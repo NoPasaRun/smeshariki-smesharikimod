@@ -207,6 +207,8 @@ public final class VcsServer {
 		try {
 			Commit c = snapshot(clean(requested), player.getGameProfile().name());
 			say(player, "Версия №" + c.id() + " «" + c.name() + "» сохранена (изменено файлов: " + c.changed() + ")");
+			int pruned = prune(com.smeshariki.mod.sync.SyncConfig.load().keepVersions);
+			if (pruned > 0) say(player, "Удалено старых версий: " + pruned + " (хранятся последние " + COMMITS.size() + ")");
 		} catch (IOException | RuntimeException e) {
 			say(player, "Не удалось сохранить версию: " + e);
 		}
@@ -379,6 +381,27 @@ public final class VcsServer {
 		} catch (java.security.NoSuchAlgorithmException e) {
 			throw new IllegalStateException(e);
 		}
+	}
+
+	/**
+	 * Оставляет {@code keep} последних версий (по номеру), остальные удаляет вместе с ненужными файлами (2026-11-20, решение пользователя: «дальняя история
+	 * неинтересна», 5). Версия под указателем ({@code head}) остаётся, даже если старше. {@code keep} ≤ 0 — ничего не удалять.
+	 *
+	 * @return сколько версий удалено
+	 */
+	private static int prune(int keep) throws IOException {
+		if (keep <= 0 || COMMITS.size() <= keep) return 0;
+		List<Integer> ids = new ArrayList<>(COMMITS.keySet());
+		java.util.Collections.sort(ids);
+		int removed = 0;
+		for (int id : ids.subList(0, ids.size() - keep)) {
+			if (id == head) continue;
+			COMMITS.remove(id);
+			Files.deleteIfExists(commitFile(id));
+			removed++;
+		}
+		if (removed > 0) collectGarbage();
+		return removed;
 	}
 
 	/** Удаляет объекты, на которые не ссылается ни одна версия. */

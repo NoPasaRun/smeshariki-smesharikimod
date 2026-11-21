@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Сборка релиза для установки с GitHub (SmesharikiMod, настройка gitRepo в config/smesharikimod.json) и, по желанию, его публикация.
 
-    python3 release.py --tag v0.1.0 --world-zip мир.zip [--shaderpack файл.zip] [--out dist] [--game-dir ~/.minecraft]
+    python3 release.py --tag v0.1.0 --world-zip мир.zip [--shaderpack файл.zip] [--resourcepack папка_или.zip ...] [--out dist] [--game-dir ~/.minecraft]
     GITHUB_TOKEN=… python3 release.py --tag v0.1.0 --world-zip мир.zip --repo владелец/имя --upload
 
 Без --upload только собирает папку dist/: manifest.json (имя, категория, размер, SHA-256) и сами файлы — их можно загрузить в релиз вручную на сайте.
 С --upload создаёт релиз в репозитории и загружает все файлы (токен GitHub с правом записи в репозиторий берётся из GITHUB_TOKEN, нигде не сохраняется);
 перед отправкой спрашивает подтверждение. Мир получают инструментом export_world.py.
 
-В релиз идут: шесть модов (gameplaymod, smesharikimod, worldmod, behaviormod, buildmod, levelmod) из <папка игры>/mods, шейдерпак и мир.
+В релиз идут: шесть модов (gameplaymod, smesharikimod, worldmod, behaviormod, buildmod, levelmod) из <папка игры>/mods, шейдерпак, ресурспаки и мир.
+Ресурспак можно дать папкой (как лежит в resourcepacks/): она упаковывается в <имя папки>.zip с постоянными датами внутри, поэтому у неизменённой папки
+сумма от релиза к релизу та же и игрок её второй раз не качает. Датапаки отдельно не нужны: они лежат в мире (<мир>/datapacks) и едут в world.zip.
 Fabric API, Sodium и Iris не включаются: игрок ставит их сам (у Fabric API имя файла содержит «+», которое GitHub переписывает, а второй экземпляр рядом
 с уже стоящим сломал бы запуск). Имена файлов релиза — только буквы, цифры, «.», «_», «-»: иначе GitHub переименует ресурс и манифест перестанет совпадать.
 """
@@ -41,6 +43,7 @@ def main():
     ap.add_argument("--tag", required=True)
     ap.add_argument("--world-zip", help="архив мира от export_world.py")
     ap.add_argument("--shaderpack", help="zip шейдерпака (необязательно)")
+    ap.add_argument("--resourcepack", action="append", default=[], help="ресурспак: zip или папка (можно несколько раз)")
     ap.add_argument("--shader-settings", help="файл настроек шейдера Имя.zip.txt (необязательно; ставится, только если у игрока его нет)")
     ap.add_argument("--out", default="dist")
     ap.add_argument("--game-dir", default=os.path.expanduser("~/.minecraft"))
@@ -74,14 +77,59 @@ def main():
         add(args.shaderpack, "shaderpack")
     if args.shader_settings:
         add(args.shader_settings, "shadersettings")
+    packs_tmp = os.path.join(out, ".packs")
+    for pack in args.resourcepack:
+        pack = os.path.abspath(os.path.expanduser(pack.rstrip("/")))
+        if os.path.isdir(pack):
+            if not os.path.isfile(os.path.join(pack, "pack.mcmeta")):
+                sys.exit("в папке ресурспака нет pack.mcmeta: " + pack)
+            os.makedirs(packs_tmp, exist_ok=True)
+            packed = os.path.join(packs_tmp, os.path.basename(pack) + ".zip")
+            with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as z:
+                for root, dirs, names in os.walk(pack):
+                    dirs.sort()
+                    for n in sorted(names):
+                        path = os.path.join(root, n)
+                        info = zipfile.ZipInfo(os.path.relpath(path, pack).replace(os.sep, "/"), date_time=(2026, 1, 1, 0, 0, 0))
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        info.external_attr = 0o644 << 16
+                        with open(path, "rb") as f:
+                            z.writestr(info, f.read())
+            add(packed, "resourcepack")
+        elif os.path.isfile(pack) and pack.lower().endswith(".zip"):
+            add(pack, "resourcepack")
+        else:
+            sys.exit("ресурспак — папка с pack.mcmeta или .zip: " + pack)
+    shutil.rmtree(packs_tmp, ignore_errors=True)
     if args.world_zip:
         with zipfile.ZipFile(args.world_zip) as z:
             tops = {n.split("/")[0] for n in z.namelist() if "/" in n}
         if len(tops) != 1:
             sys.exit("в архиве мира должна быть одна папка, найдено: %s" % sorted(tops))
-        add(args.world_zip, "world", name="world.zip", world=tops.pop())
+        top = tops.pop()
+        # список файлов мира с суммами: загрузчик обновляет уже установленный мир только изменившимися файлами (SmesharikiMod WorldUpdate)
+        contents = {}
+        with zipfile.ZipFile(args.world_zip) as z:
+            for info in z.infolist():
+                if info.is_dir() or not info.filename.startswith(top + "/"):
+                    continue
+                h = hashlib.sha256()
+                with z.open(info) as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                contents[info.filename[len(top) + 1:]] = [info.file_size, h.hexdigest()]
+        add(args.world_zip, "world", name="world.zip", world=top, contents=contents)
+        print("  в мире файлов: %d (список с суммами — в манифесте)" % len(contents))
+    # старые загрузчики (до 2026-11-21) читают манифест не больше 1 МБ: больше — у них ломается вся проверка, и даже новый SmesharikiMod они не получат
+    manifest = json.dumps({"tag": args.tag, "files": files, "obsolete": OBSOLETE}, ensure_ascii=False, indent=2)
+    if len(manifest.encode("utf-8")) > 900 * 1024:
+        manifest = json.dumps({"tag": args.tag, "files": files, "obsolete": OBSOLETE}, ensure_ascii=False, separators=(",", ":"))
+    size = len(manifest.encode("utf-8"))
+    if size > 1000 * 1024:
+        sys.exit("manifest.json %.0f КБ — больше 1 МБ: старые загрузчики его не прочтут (слишком много файлов в мире)" % (size / 1024))
     with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"tag": args.tag, "files": files, "obsolete": OBSOLETE}, f, ensure_ascii=False, indent=2)
+        f.write(manifest)
+    print("manifest.json: %.0f КБ" % (size / 1024))
     print("собрано: %s (%d файлов + manifest.json)" % (out, len(files)))
     if not args.upload:
         print("не опубликовано: загрузите содержимое dist/ в релиз %s вручную или запустите с --upload" % args.tag)

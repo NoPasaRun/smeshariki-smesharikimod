@@ -38,12 +38,22 @@ public class SyncConfig {
 	 * {@code manifest.json} и файлы. По умолчанию — репозиторий демо; пусто — не проверять. Проверка один раз при запуске игры на экране заголовка, установка только по согласию.
 	 */
 	public String gitRepo = "NoPasaRun/smeshariki-demo";
-	/** Игрок отказался скачивать мир из релиза (кнопка «Мир» в окне установки): не предлагать одну только карту при каждом запуске. */
-	public boolean gitSkipWorld = false;
-	/** Проверять релиз при запуске игры. */
+	/**
+	 * Разделы окна установки с GitHub, которые игрок выключил ({@code world}, {@code mods}, {@code resourcepacks}, {@code shaderpacks}): запоминаются при
+	 * «Скачать и установить»; если новое есть только в них, окно при запуске не показывается.
+	 */
+	public List<String> gitSkip = new ArrayList<>();
+	/** Прежняя настройка (только мир); при чтении переносится в {@link #gitSkip}, в файл больше не пишется. */
+	public Boolean gitSkipWorld;
+	/** Проверять релиз при запуске игры (кнопка «Больше не спрашивать» выключает; окно загрузчика открывается и кнопкой в главном меню). */
 	public boolean gitAutoCheck = true;
 	/** Адрес API (для проверок на своём узле можно указать {@code http://localhost:порт}). */
 	public String gitApiBase = "https://api.github.com";
+	/**
+	 * Сколько последних версий мира (V) хранить: при сохранении новой более старые удаляются вместе с файлами, на которые больше никто не ссылается.
+	 * Версия, на которую указывает откат, не удаляется. 0 и меньше — хранить все.
+	 */
+	public int keepVersions = 5;
 
 	public boolean isEnabled(SyncCategory category) {
 		return switch (category) {
@@ -58,7 +68,7 @@ public class SyncConfig {
 		return Math.min(FileEntry.MAX_FILE_SIZE, Math.max(1, maxFileSizeMb) * 1024L * 1024L);
 	}
 
-	/** Записывает настройки в {@code config/smesharikimod.json} (сейчас — запоминание отказа от мира). */
+	/** Записывает настройки в {@code config/smesharikimod.json} (выбор разделов и «Больше не спрашивать» в окне установки). */
 	public void save() {
 		Path file = FabricLoader.getInstance().getConfigDir().resolve("smesharikimod.json");
 		try (Writer writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
@@ -88,6 +98,10 @@ public class SyncConfig {
 					if (config.excludeFiles == null) {
 						config.excludeFiles = new ArrayList<>();
 					}
+					if (config.gitSkip == null) config.gitSkip = new ArrayList<>();
+					else config.gitSkip = new ArrayList<>(config.gitSkip);
+					if (Boolean.TRUE.equals(config.gitSkipWorld) && !config.gitSkip.contains("world")) config.gitSkip.add("world");
+					config.gitSkipWorld = null;
 				}
 			} catch (IOException | RuntimeException e) {
 				LOGGER.warn("Не удалось прочитать {}, использую значения по умолчанию", file, e);

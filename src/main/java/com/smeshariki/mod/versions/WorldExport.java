@@ -5,7 +5,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -28,19 +27,20 @@ import net.minecraft.world.level.storage.LevelResource;
  * <p>
  * Не попадает в архив: история версий (гигабайты), {@code session.lock}, {@code level.dat_old}, данные игроков ({@code players/}, {@code playerdata/},
  * {@code advancements/}, {@code stats/}: новый игрок начнёт с нуля), прогоны и статистика уровней ({@code data/levelmod/levels.dat} и копии).
- * Добавляется {@code data/levelmod/places.json} — локации и группы из {@code <папка игры>/data/levelmod/worlds/<мир>/places.json}
- * (вне мира они живут в файле, а у получателя папка мира может называться иначе).
+ * Всё остальное идёт как есть, в том числе данные модов в {@code data/} мира: локации и группы ({@code data/levelmod/places.json}), уровни
+ * ({@code data/levelmod/levels/}), кат-сцены, музыка кат-сцен в ресурспаке мира ({@code resourcepacks/resources.zip}). До 2026-11-21 локации жили вне мира
+ * и подкладывались в архив отдельно; теперь LevelMod сам переносит их в мир при первом открытии.
  */
 public final class WorldExport {
 	private static final Set<String> SKIP_DIRS = Set.of("managementmod_versions", "buildmod_vcs", "players", "playerdata", "advancements", "stats");
 	private static final Set<String> SKIP_FILES = Set.of("session.lock", "level.dat_old", "uid.dat");
-	private static final Set<String> LEVELMOD_PROGRESS = Set.of("levels.dat", "levels.dat.pre_places.bak", "ghosts.dat");
+	private static final Set<String> LEVELMOD_PROGRESS = Set.of("levels.dat", "levels.dat.pre_places.bak", "ghosts.dat", "levels.tmp", "places.json.tmp");
 	private static final String PLACES = "data/levelmod/places.json";
 
 	private WorldExport() {
 	}
 
-	/** Итог экспорта: где архив, сколько файлов и байт, были ли добавлены локации. */
+	/** Итог экспорта: где архив, сколько файлов и байт, есть ли в мире локации. */
 	public record Result(Path file, int files, long bytes, boolean places) {
 	}
 
@@ -61,8 +61,8 @@ public final class WorldExport {
 		return true;
 	}
 
-	/** Запись архива из папки мира (на диске уже всё сохранено). {@code places} — файл локаций или {@code null}. */
-	public static Result write(Path world, String name, Path places, Path out) throws IOException {
+	/** Запись архива из папки мира (на диске уже всё сохранено). */
+	public static Result write(Path world, String name, Path out) throws IOException {
 		if (!Files.isRegularFile(world.resolve("level.dat"))) throw new IOException("не мир (нет level.dat): " + world);
 		if (!validName(name)) throw new IOException("недопустимое имя мира: " + name);
 		Files.createDirectories(out.toAbsolutePath().getParent());
@@ -72,28 +72,17 @@ public final class WorldExport {
 		boolean withPlaces = false;
 		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(tmp))) {
 			zip.setLevel(Deflater.DEFAULT_COMPRESSION);
-			Set<String> written = new HashSet<>();
 			List<String> rels = new ArrayList<>();
-			// историю версий (гигабайты) не обходим вовсе
 			try (Stream<Path> walk = Files.walk(world)) {
 				walk.filter(Files::isRegularFile).forEach(p -> rels.add(world.relativize(p).toString().replace('\\', '/')));
 			}
 			java.util.Collections.sort(rels);
 			for (String rel : rels) {
 				if (skipped(rel) || skippedByParent(rel)) continue;
-				if (places != null && rel.equals(PLACES)) continue; // вместо него — файл из папки данных игры
 				put(zip, world.resolve(rel), name + "/" + rel);
-				written.add(rel);
+				withPlaces |= rel.equals(PLACES);
 				count++;
 				bytes += Files.size(world.resolve(rel));
-			}
-			if (places != null && Files.isRegularFile(places)) {
-				put(zip, places, name + "/" + PLACES);
-				withPlaces = true;
-				count++;
-				bytes += Files.size(places);
-			} else if (written.contains(PLACES)) {
-				withPlaces = true;
 			}
 		} catch (IOException | RuntimeException e) {
 			Files.deleteIfExists(tmp);
@@ -133,7 +122,7 @@ public final class WorldExport {
 			String name = world.getFileName().toString();
 			Path game = FabricLoader.getInstance().getGameDir();
 			Path out = game.resolve("data").resolve("smesharikimod").resolve("exports").resolve(name + ".zip");
-			Result r = write(world, name, game.resolve("data").resolve("levelmod").resolve("worlds").resolve(name).resolve("places.json"), out);
+			Result r = write(world, name, out);
 			player.sendSystemMessage(Component.translatable("gui.smesharikimod.export.done", r.file().toString(), String.format("%.1f", Files.size(r.file()) / 1048576.0)));
 			if (!r.places()) player.sendSystemMessage(Component.translatable("gui.smesharikimod.export.no_places"));
 		} catch (IOException | RuntimeException e) {

@@ -4,6 +4,7 @@ import com.smeshariki.ui.Ui;
 
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
@@ -23,6 +24,9 @@ public class SyncScreen extends Screen {
 	/** Экран подключения, поверх которого мы показаны: он же «тикает» соединение. */
 	private final Screen previous;
 	private SyncSession.State shown;
+	/** Нижняя граница списка файлов (над кнопками предложения). */
+	private int listBottom;
+	private static final int ROW_W = 310, GAP = 4;
 
 	public SyncScreen(SyncSession session, Screen previous) {
 		this(session, previous, null);
@@ -43,21 +47,75 @@ public class SyncScreen extends Screen {
 		int y = height - 28;
 		switch (shown) {
 			case OFFER -> {
-				if (session.hasWorld()) {
-					addRenderableWidget(Button.builder(Component.translatable(session.worldSelected() ? "smesharikimod.world.on" : "smesharikimod.world.off"), b -> {
-						session.setWorldSelected(!session.worldSelected());
-						rebuildWidgets();
-					}).bounds(cx - 155, y - 24, 310, 20).build());
+				// снизу вверх: «Скачать» и «Отказаться» (и доп. кнопка, если влезает в ряд), над ними — доп. кнопка, если не влезла, выше — разделы
+				Button accept = Button.builder(Component.translatable("smesharikimod.accept"), b -> session.start()).build();
+				accept.active = session.canStart();
+				Button decline = Button.builder(Component.translatable("smesharikimod.decline"), b -> onClose()).build();
+				Component extraLabel = session.extraLabel();
+				Button extra = extraLabel == null ? null : Button.builder(extraLabel, b -> {
+					if (session.extraAction()) onClose();
+					else rebuildWidgets();
+				}).build();
+				int rowY = y;
+				if (extra == null) row(rowY, accept, decline);
+				else if (fits(accept, decline, extra)) row(rowY, accept, decline, extra);
+				else {
+					row(rowY, accept, decline);
+					rowY -= 24;
+					row(rowY, extra);
 				}
-				addRenderableWidget(Button.builder(Component.translatable("smesharikimod.accept"), b -> session.start())
-					.bounds(cx - 155, y, 150, 20).build());
-				addRenderableWidget(Button.builder(Component.translatable("smesharikimod.decline"), b -> onClose())
-					.bounds(cx + 5, y, 150, 20).build());
+				List<GitSection> sections = session.sections();
+				if (!sections.isEmpty()) {
+					rowY -= 24;
+					Button[] toggles = new Button[sections.size()];
+					for (int i = 0; i < toggles.length; i++) {
+						GitSection section = sections.get(i);
+						boolean on = session.sectionSelected(section);
+						Component name = Component.translatable(section.key());
+						toggles[i] = Button.builder(Component.literal(on ? "✔ " : "✘ ").withColor(on ? 0xFF55FF55 : RED).append(name.copy().withColor(on ? WHITE : GRAY)), b -> {
+							session.setSectionSelected(section, !session.sectionSelected(section));
+							rebuildWidgets();
+						}).tooltip(Tooltip.create(Component.translatable(on ? "smesharikimod.section.on" : "smesharikimod.section.off", name))).build();
+					}
+					row(rowY, toggles);
+				}
+				listBottom = rowY - 4;
 			}
 			case DOWNLOADING -> addRenderableWidget(Button.builder(Component.translatable("smesharikimod.cancel"),
 				b -> session.cancel()).bounds(cx - 75, y, 150, 20).build());
 			case DONE -> addRenderableWidget(Button.builder(Component.translatable("smesharikimod.close"),
 				b -> onClose()).bounds(cx - 75, y, 150, 20).build());
+		}
+	}
+
+	private int textWidth(Button b) {
+		return font.width(b.getMessage()) + 12;
+	}
+
+	private boolean fits(Button... buttons) {
+		int sum = (buttons.length - 1) * GAP;
+		for (Button b : buttons) sum += textWidth(b);
+		return sum <= Math.min(ROW_W, width - 10);
+	}
+
+	/** Ряд кнопок по центру, общая ширина {@link #ROW_W} (не шире экрана); ширина каждой — по подписи, остаток делится поровну. */
+	private void row(int y, Button... buttons) {
+		int total = Math.min(ROW_W, width - 10);
+		int free = total - (buttons.length - 1) * GAP;
+		int need = 0;
+		for (Button b : buttons) need += textWidth(b);
+		int extra = Math.max(0, free - need) / buttons.length;
+		int x = width / 2 - total / 2;
+		for (int i = 0; i < buttons.length; i++) {
+			Button b = buttons[i];
+			int w = need > free ? free / buttons.length : textWidth(b) + extra;
+			if (i == buttons.length - 1) w = width / 2 - total / 2 + total - x; // последний добирает округление
+			b.setX(x);
+			b.setY(y);
+			b.setWidth(w);
+			b.setHeight(20);
+			addRenderableWidget(b);
+			x += w + GAP;
 		}
 	}
 
@@ -112,7 +170,7 @@ public class SyncScreen extends Screen {
 			session.selectedCount(), formatSize(session.totalBytes())), width / 2, y, GRAY);
 		y += font.lineHeight + 8;
 
-		int maxLines = Math.max(1, (height - (session.hasWorld() ? 64 : 40) - y) / (font.lineHeight + 2));
+		int maxLines = Math.max(1, (listBottom - y) / (font.lineHeight + 2));
 		List<SyncSession.Item> items = session.items();
 		int shownCount = items.size() > maxLines ? maxLines - 1 : items.size();
 		int x = Math.max(20, width / 2 - 160);
@@ -121,8 +179,8 @@ public class SyncScreen extends Screen {
 			String line = "[" + Component.translatable(item.entry().category().translationKey).getString() + "] "
 				+ item.entry().name() + " — " + formatSize(item.entry().size())
 				+ (item.isUpdate() ? " (" + Component.translatable("smesharikimod.update").getString() + ")" : "");
-			boolean skipped = item.entry().category() == com.smeshariki.mod.sync.SyncCategory.WORLD && !session.worldSelected();
-			if (skipped) line += " — " + Component.translatable("smesharikimod.world.skipped").getString();
+			boolean skipped = !session.isSelected(item);
+			if (skipped) line += " — " + Component.translatable("smesharikimod.skipped").getString();
 			g.text(font, line, x, y, skipped ? GRAY : WHITE);
 			y += font.lineHeight + 2;
 		}

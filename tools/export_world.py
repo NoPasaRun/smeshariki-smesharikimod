@@ -7,8 +7,9 @@
 (players/, playerdata/, advancements/, stats/: новый игрок начнёт с нуля), прогоны и статистика уровней (data/levelmod/levels.dat и копии: вернуть
 флагом --keep-progress), прежний ghosts.dat. Всё остальное (блоки, сущности, смешарики, платформы и стены, кат-сцены, маршруты брёвен) идёт как есть.
 
-Что ДОБАВЛЯЕТСЯ: data/levelmod/places.json в мире — локации и группы из <папка игры>/data/levelmod/worlds/<мир>/places.json (вне мира они живут
-в файле, а у получателя папка мира может называться иначе); LevelMod подхватывает его при первом открытии мира.
+Данные модов лежат в самом мире (с 2026-11-21): локации и группы — data/levelmod/places.json, уровни — data/levelmod/levels/, кат-сцены,
+музыка кат-сцен — resourcepacks/resources.zip. Они идут как есть. Только если мир ещё не открывали новым LevelMod (локации и уровни остались
+в папке игры: <папка игры>/data/levelmod/worlds/<мир>/places.json и data/levelmod/levels/), они подкладываются в архив оттуда.
 
 Игра должна быть закрыта (файлы региона читаются как есть). Мир не изменяется, архив пишется отдельно.
 """
@@ -19,7 +20,7 @@ import zipfile
 
 SKIP_DIRS = {"managementmod_versions", "buildmod_vcs", "players", "playerdata", "advancements", "stats"}
 SKIP_FILES = {"session.lock", "level.dat_old", "uid.dat"}
-LEVELMOD_PROGRESS = {"levels.dat", "levels.dat.pre_places.bak", "ghosts.dat"}
+LEVELMOD_PROGRESS = {"levels.dat", "levels.dat.pre_places.bak", "ghosts.dat", "levels.tmp", "places.json.tmp"}
 
 
 def skipped(rel, keep_progress):
@@ -70,11 +71,22 @@ def main():
                     continue
                 z.write(path, name + "/" + rel)
                 total += os.path.getsize(path)
-        if os.path.isfile(places):
+        in_world = os.path.join(world, "data", "levelmod", "places.json")
+        if os.path.isfile(in_world):
+            print("локации и группы — из мира: data/levelmod/places.json")
+        elif os.path.isfile(places):
+            # мир ещё не открывали новым LevelMod: локации и уровни в папке игры
             z.write(places, name + "/data/levelmod/places.json")
-            print("локации и группы добавлены: data/levelmod/places.json")
+            print("локации и группы добавлены из папки игры: data/levelmod/places.json")
+            levels = os.path.join(game, "data", "levelmod", "levels")
+            if not os.path.isdir(os.path.join(world, "data", "levelmod", "levels")) and os.path.isdir(levels):
+                for root, dirs, files in os.walk(levels):
+                    for f in sorted(files):
+                        path = os.path.join(root, f)
+                        z.write(path, name + "/data/levelmod/levels/" + os.path.relpath(path, levels).replace(os.sep, "/"))
+                print("уровни добавлены из папки игры: data/levelmod/levels/")
         else:
-            print("ВНИМАНИЕ: нет файла локаций " + places + " — в чужом мире уровень не загрузится (локации не отмечены)")
+            print("ВНИМАНИЕ: в мире нет data/levelmod/places.json — в чужом мире уровень не загрузится (локации не отмечены)")
     packed = os.path.getsize(out)
     print("готово: %s\n  мир «%s»: %.1f МБ -> архив %.1f МБ" % (out, name, total / 1048576, packed / 1048576))
 

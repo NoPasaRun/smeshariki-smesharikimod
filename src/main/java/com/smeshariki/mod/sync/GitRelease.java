@@ -40,8 +40,14 @@ public final class GitRelease {
 	private static final Set<String> HOSTS = Set.of("api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com");
 	private static final int MAX_HOPS = 6;
 
-	/** Что поставить: файл манифеста, откуда его взять и (для мира) под каким именем лежит в {@code saves/}. */
-	public record Entry(FileEntry file, String url, String world) {
+	/**
+	 * Что поставить: файл манифеста, откуда его взять и (для мира) под каким именем лежит в {@code saves/}. Для мира ещё {@code contents} (путь → SHA-256,
+	 * пусто у старых релизов) и {@code update}: {@code null} — мир ставится целиком, иначе — обновление уже установленного ({@link WorldUpdate}).
+	 */
+	public record Entry(FileEntry file, String url, String world, Map<String, String> contents, WorldUpdate.Plan update) {
+		public Entry(FileEntry file, String url, String world) {
+			this(file, url, world, Map.of(), null);
+		}
 	}
 
 	/** Итог проверки релиза: метка релиза, то, чего на диске нет или что отличается, и устаревшие моды из {@code mods/}, которые надо отключить (прежние имена: старый jar рядом с новым ломает запуск). */
@@ -155,7 +161,8 @@ public final class GitRelease {
 		}
 		String manifestUrl = urls.get("manifest.json");
 		if (manifestUrl == null) throw new IOException("в релизе нет manifest.json");
-		JsonObject manifest = JsonParser.parseString(text(client, URI.create(manifestUrl), base, 1 << 20)).getAsJsonObject();
+		// у мира в манифесте список всех файлов: манифест может быть в несколько мегабайт
+		JsonObject manifest = JsonParser.parseString(text(client, URI.create(manifestUrl), base, 32L << 20)).getAsJsonObject();
 		JsonArray files = manifest.getAsJsonArray("files");
 		List<Entry> entries = new ArrayList<>();
 		for (JsonElement element : files) {
@@ -171,7 +178,17 @@ public final class GitRelease {
 			if (category == SyncCategory.WORLD) {
 				world = f.has("world") ? f.get("world").getAsString() : "";
 				if (!safeWorldName(world)) throw new IOException("неверное имя мира в манифесте");
-				if (Files.exists(gameDir.resolve("saves").resolve(world))) continue;
+				Map<String, String> contents = f.has("contents") && f.get("contents").isJsonObject() ? WorldUpdate.parseContents(f.getAsJsonObject("contents")) : Map.of();
+				if (Files.exists(gameDir.resolve("saves").resolve(world))) {
+					// мир уже есть: старый релиз без списка файлов — не трогаем; иначе ищем отличия по файлам
+					if (contents.isEmpty()) continue;
+					WorldUpdate.Plan update = WorldUpdate.scan(gameDir, world, contents);
+					if (update.files().isEmpty()) continue;
+					entries.add(new Entry(file, url, world, contents, update));
+				} else {
+					entries.add(new Entry(file, url, world, contents, null));
+				}
+				continue;
 			} else {
 				Path local = gameDir.resolve(category.dir).resolve(name);
 				// настройки шейдера игрок меняет сам: имеющийся файл не заменяем

@@ -7,8 +7,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -38,10 +43,16 @@ public final class GitSession implements SyncView {
 	private volatile long doneBytes;
 	private volatile int next, installed;
 	private volatile boolean modsInstalled, cancelled;
-	/** Скачивать ли мир (по умолчанию да; игрок может отказаться кнопкой в окне). */
-	private volatile boolean worldSelected = true;
-	private volatile java.util.function.Consumer<Boolean> worldChoiceListener;
+	/** Выключенные игроком разделы (по умолчанию все включены). */
+	private final Set<GitSection> skipped = EnumSet.noneOf(GitSection.class);
+	private final List<GitSection> sections;
+	private volatile Consumer<Set<GitSection>> choiceListener;
+	private volatile Supplier<Component> extraLabel;
+	private volatile BooleanSupplier extraAction;
 	private volatile String current = "";
+	/** Поставленные в этот раз ресурспаки и что с ними сделать (клиент их включает; в проверке вне игры слушателя нет). */
+	private final List<String> packs = new CopyOnWriteArrayList<>();
+	private volatile Consumer<List<String>> packsListener;
 	private Thread worker;
 
 	public GitSession(String apiBase, String repo, GitRelease.Plan plan, Path gameDir) {
@@ -56,6 +67,10 @@ public final class GitSession implements SyncView {
 			Path local = gameDir.resolve(file.category().dir).resolve(file.name());
 			items.add(new SyncSession.Item(i, file, file.category() != SyncCategory.WORLD && Files.exists(local) ? List.of(local) : List.of()));
 		}
+		this.sections = java.util.Arrays.stream(GitSection.values())
+			.filter(s -> items.stream().anyMatch(i -> GitSection.of(i.entry().category()) == s)).toList();
+		// мир со своей историей версий (V) — рабочий мир автора: обновление из релиза по умолчанию выключено
+		if (entries.stream().anyMatch(e -> e.update() != null && e.update().authored())) skipped.add(GitSection.WORLD);
 	}
 
 	@Override
@@ -70,36 +85,72 @@ public final class GitSession implements SyncView {
 
 	@Override
 	public long totalBytes() {
-		return items.stream().filter(this::selected).mapToLong(i -> i.entry().size()).sum();
-	}
-
-	private boolean selected(SyncSession.Item item) {
-		return worldSelected || item.entry().category() != SyncCategory.WORLD;
+		return items.stream().filter(this::isSelected).mapToLong(i -> i.entry().size()).sum();
 	}
 
 	@Override
-	public boolean hasWorld() {
-		return items.stream().anyMatch(i -> i.entry().category() == SyncCategory.WORLD);
+	public boolean isSelected(SyncSession.Item item) {
+		return sectionSelected(GitSection.of(item.entry().category()));
 	}
 
 	@Override
-	public boolean worldSelected() {
-		return worldSelected;
+	public List<GitSection> sections() {
+		return sections;
 	}
 
 	@Override
-	public void setWorldSelected(boolean selected) {
-		if (state == SyncSession.State.OFFER) worldSelected = selected;
-	}
-
-	/** Что сделать с выбором игрока, когда он нажал «Скачать и установить» (клиент запоминает отказ в настройках). */
-	public void onWorldChoice(java.util.function.Consumer<Boolean> listener) {
-		this.worldChoiceListener = listener;
+	public synchronized boolean sectionSelected(GitSection section) {
+		return !skipped.contains(section);
 	}
 
 	@Override
-	public int selectedCount() {
-		return (int) items.stream().filter(this::selected).count();
+	public synchronized void setSectionSelected(GitSection section, boolean selected) {
+		if (state != SyncSession.State.OFFER) return;
+		if (selected) skipped.remove(section);
+		else skipped.add(section);
+	}
+
+	/** Выключить разделы, от которых игрок отказался раньше (из настроек). */
+	public void skip(Set<GitSection> sections) {
+		for (GitSection s : sections) setSectionSelected(s, false);
+	}
+
+	/** Что сделать с выбором игрока, когда он нажал «Скачать и установить»: получает выключенные разделы (клиент запоминает их в настройках). */
+	public void onChoice(Consumer<Set<GitSection>> listener) {
+		this.choiceListener = listener;
+	}
+
+	/** Что сделать с поставленными ресурспаками (имена файлов в {@code resourcepacks/}); зовётся из потока загрузки в конце. */
+	public void onPacksInstalled(Consumer<List<String>> listener) {
+		this.packsListener = listener;
+	}
+
+	/** Поставленные в этот раз ресурспаки. */
+	public List<String> installedPacks() {
+		return List.copyOf(packs);
+	}
+
+	/** Дополнительная кнопка окна: подпись (спрашивается при каждой перестройке окна) и действие ({@code true} — закрыть окно). */
+	public void setExtra(Supplier<Component> label, BooleanSupplier action) {
+		this.extraLabel = label;
+		this.extraAction = action;
+	}
+
+	@Override
+	public Component extraLabel() {
+		var label = extraLabel;
+		return label == null ? null : label.get();
+	}
+
+	@Override
+	public boolean extraAction() {
+		var action = extraAction;
+		return action != null && action.getAsBoolean();
+	}
+
+	@Override
+	public boolean canStart() {
+		return selectedCount() > 0 || !obsolete.isEmpty();
 	}
 
 	@Override
@@ -146,6 +197,11 @@ public final class GitSession implements SyncView {
 	public Component warning() {
 		Component warning = Component.translatable("smesharikimod.git.warning", repo);
 		if (!obsolete.isEmpty()) warning = warning.copy().append(" ").append(Component.translatable("smesharikimod.git.obsolete", String.join(", ", obsolete)));
+		for (GitRelease.Entry e : entries) {
+			if (e.update() == null) continue;
+			warning = warning.copy().append(" ").append(Component.translatable("smesharikimod.git.world_update", e.world(), String.valueOf(e.update().files().size())));
+			if (e.update().authored()) warning = warning.copy().append(" ").append(Component.translatable("smesharikimod.git.world_authored"));
+		}
 		return warning;
 	}
 
@@ -157,8 +213,15 @@ public final class GitSession implements SyncView {
 	public void start() {
 		if (state != SyncSession.State.OFFER) return;
 		state = SyncSession.State.DOWNLOADING;
-		var listener = worldChoiceListener;
-		if (listener != null && hasWorld()) listener.accept(worldSelected);
+		var listener = choiceListener;
+		if (listener != null) {
+			Set<GitSection> choice;
+			synchronized (this) {
+				choice = EnumSet.noneOf(GitSection.class);
+				choice.addAll(skipped);
+			}
+			listener.accept(choice);
+		}
 		worker = new Thread(this::run, "SmesharikiMod-Git-Download");
 		worker.setDaemon(true);
 		worker.start();
@@ -174,13 +237,14 @@ public final class GitSession implements SyncView {
 	private void run() {
 		for (int i = 0; i < items.size() && !cancelled; i++) {
 			var item = items.get(i);
-			if (!selected(item)) continue;
+			if (!isSelected(item)) continue;
 			next++;
 			current = item.entry().name();
 			try {
 				install(entries.get(i), item);
 				installed++;
 				modsInstalled |= item.entry().category() == SyncCategory.MOD;
+				if (item.entry().category() == SyncCategory.RESOURCE_PACK) packs.add(item.entry().name());
 			} catch (InterruptedException e) {
 				cancelled = true;
 			} catch (IOException | RuntimeException e) {
@@ -189,6 +253,8 @@ public final class GitSession implements SyncView {
 			}
 		}
 		if (!cancelled) disableObsolete();
+		var listener = packsListener;
+		if (listener != null && !packs.isEmpty()) listener.accept(List.copyOf(packs));
 		state = SyncSession.State.DONE;
 	}
 
@@ -217,7 +283,12 @@ public final class GitSession implements SyncView {
 			String sum = GitRelease.download(apiBase, entry.url(), part, n -> doneBytes += n);
 			if (!sum.equals(file.sha256())) throw new IOException("контрольная сумма не совпала");
 			if (file.category() == SyncCategory.WORLD) {
-				unpackWorld(part, dir, entry.world());
+				if (entry.update() == null) {
+					unpackWorld(part, dir, entry.world());
+					if (!entry.contents().isEmpty()) com.smeshariki.mod.sync.WorldUpdate.installedAll(gameDir, entry.world(), entry.contents());
+				} else {
+					updateWorld(part, dir, entry);
+				}
 				return;
 			}
 			Path target = dir.resolve(file.name()).normalize();
@@ -237,8 +308,40 @@ public final class GitSession implements SyncView {
 		if (!saves.equals(target.getParent())) throw new IOException("недопустимое имя мира");
 		if (Files.exists(target)) throw new IOException("мир «" + world + "» уже есть");
 		Path tmp = saves.resolve(".smesharikimod-unpack-" + System.nanoTime());
-		Files.createDirectories(tmp);
 		try {
+			Files.move(unpack(zip, tmp), target);
+		} finally {
+			deleteTree(tmp);
+		}
+	}
+
+	/** Обновление установленного мира: архив распаковывается во временную папку, в мир идут только файлы плана, заменяемые — в {@code backups/}. */
+	private void updateWorld(Path zip, Path saves, GitRelease.Entry entry) throws IOException {
+		String world = entry.world();
+		Path target = saves.resolve(world).normalize();
+		if (!saves.equals(target.getParent())) throw new IOException("недопустимое имя мира");
+		Path tmp = saves.resolve(".smesharikimod-unpack-" + System.nanoTime());
+		String stamp = (tag.isEmpty() ? "" : tag.replaceAll("[^A-Za-z0-9._-]", "_") + "-") + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+		Path backup = gameDir.resolve("backups").resolve("smesharikimod").resolve(world + "-" + stamp);
+		try {
+			com.smeshariki.mod.sync.WorldUpdate.apply(gameDir, world, unpack(zip, tmp), entry.update(), backup);
+			SmesharikiMod.LOGGER.info("Мир «{}» обновлён из релиза {}: {} файлов, прежние — в {}", world, tag, entry.update().files().size(), backup);
+		} finally {
+			deleteTree(tmp);
+		}
+	}
+
+	private static void deleteTree(Path dir) throws IOException {
+		if (!Files.exists(dir)) return;
+		try (var walk = Files.walk(dir)) {
+			for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
+		}
+	}
+
+	/** Распаковать архив мира в {@code tmp} (с проверкой путей и размера); вернуть корень мира внутри. */
+	private static Path unpack(Path zip, Path tmp) throws IOException {
+		Files.createDirectories(tmp);
+		{
 			long total = 0;
 			int count = 0;
 			try (InputStream raw = Files.newInputStream(zip); ZipInputStream in = new ZipInputStream(raw)) {
@@ -270,13 +373,7 @@ public final class GitSession implements SyncView {
 					else throw new IOException("в архиве не мир (нет level.dat)");
 				}
 			}
-			Files.move(root, target);
-		} finally {
-			if (Files.exists(tmp)) {
-				try (var walk = Files.walk(tmp)) {
-					for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
-				}
-			}
+			return root;
 		}
 	}
 }

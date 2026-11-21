@@ -26,21 +26,41 @@ public interface SyncView {
 
 	String currentName();
 
-	/** Есть ли в предложении мир, который можно не скачивать (только установка с GitHub). */
-	default boolean hasWorld() {
-		return false;
+	/** Разделы предложения, которые игрок может включать и выключать (только установка с GitHub; у раздачи с хоста — пусто). */
+	default List<GitSection> sections() {
+		return List.of();
 	}
 
-	default boolean worldSelected() {
+	default boolean sectionSelected(GitSection section) {
 		return true;
 	}
 
-	default void setWorldSelected(boolean selected) {
+	default void setSectionSelected(GitSection section, boolean selected) {
 	}
 
-	/** Сколько файлов будет установлено с учётом отказа от мира. */
+	/** Будет ли файл установлен с учётом выключенных разделов. */
+	default boolean isSelected(SyncSession.Item item) {
+		return true;
+	}
+
+	/** Сколько файлов будет установлено с учётом выключенных разделов. */
 	default int selectedCount() {
-		return items().size();
+		return (int) items().stream().filter(this::isSelected).count();
+	}
+
+	/** Можно ли нажать «Скачать и установить». */
+	default boolean canStart() {
+		return selectedCount() > 0;
+	}
+
+	/** Дополнительная кнопка окна предложения («Больше не спрашивать»); {@code null} — её нет. */
+	default Component extraLabel() {
+		return null;
+	}
+
+	/** Нажатие дополнительной кнопки; {@code true} — закрыть окно. */
+	default boolean extraAction() {
+		return false;
 	}
 
 	void start();
