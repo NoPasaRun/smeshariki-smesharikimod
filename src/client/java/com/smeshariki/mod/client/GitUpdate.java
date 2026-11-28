@@ -6,6 +6,7 @@ import java.util.function.Consumer;
 import com.smeshariki.mod.SmesharikiMod;
 import com.smeshariki.mod.sync.GitRelease;
 import com.smeshariki.mod.sync.SyncConfig;
+import com.smeshariki.ui.MenuRow;
 
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.Screens;
@@ -23,7 +24,7 @@ import net.minecraft.network.chat.Component;
  * <ul>
  * <li>При запуске игры (один раз, на экране заголовка, если {@code gitAutoCheck}): есть что ставить вне выключенных разделов — окно предложения
  * с кнопкой «Больше не спрашивать» (выключает {@code gitAutoCheck}). Сетевая ошибка только пишется в журнал.</li>
- * <li>Кнопка «Загрузчик» в главном меню открывает загрузчик всегда: проверка, затем то же окно (или «всё установлено»), с переключателем
+ * <li>Кнопка «Загрузчик» в сетке главного меню, в паре с Realms ({@link MenuRow}) открывает загрузчик всегда: проверка, затем то же окно (или «всё установлено»), с переключателем
  * «Спрашивать при запуске».</li>
  * </ul>
  */
@@ -37,13 +38,17 @@ final class GitUpdate {
 		ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
 			if (!(screen instanceof TitleScreen) || repo(SyncConfig.load()).isEmpty()) return;
 			Button button = Button.builder(Component.translatable("smesharikimod.loader.button"), b -> open(client, screen))
-				.bounds(4, 4, 90, 20)
 				.tooltip(Tooltip.create(Component.translatable("smesharikimod.loader.tooltip")))
 				.build();
-			try {
-				Screens.getWidgets(screen).add(button);
-			} catch (RuntimeException e) {
-				// экран не принимает чужие кнопки — загрузчик останется только при запуске
+			// в общей сетке меню (2026-11-23, по просьбе): в паре с «Minecraft Realms» — отдельной строке на экране высотой 240 места нет
+			// («Настройки / Выйти» уходили под надпись внизу); нет Realms — строкой над «Настройки… / Выйти», нет и её — слева сверху, как раньше
+			if (!MenuRow.pairWith(screen, "menu.online", button) && !MenuRow.insertBefore(screen, "menu.options", button, false)) {
+				button.setRectangle(90, 20, 4, 4);
+				try {
+					Screens.getWidgets(screen).add(button);
+				} catch (RuntimeException e) {
+					// загрузчик останется только при запуске
+				}
 			}
 		});
 	}
